@@ -30,6 +30,8 @@
 
 typedef struct { u32 texture; float cut[4]; u32 icon; } IconCut;
 #include "items.h"
+typedef struct { u8 map, area; signed char dx, dy; short x, z; } Shift;
+#include "shifts.h"
 
 #define ICON_INIT 0x61912C   // cUIOQuestMapIcon: makes its icon instances
 #define ICON_UPDATE 0x61947C // cUIOQuestMapIcon: places them, every frame
@@ -50,6 +52,7 @@ typedef struct { u32 texture; float cut[4]; u32 icon; } IconCut;
 #define GUI_INST_SPLIT 0x298 // instances below it in the array at +0xF8, the rest at +0x294
 #define INST_OBJECTS 0xD8
 #define OBJ_ICON 1 // the instance's objects: 0 icn root, 1 Tex_icn
+#define ICON_VTABLE 0x1774C14 // a live icon object starts with it
 #define ICON_GUI 0x24
 #define ICON_VIEW 0xCC
 #define ICON_INST_SRC 0xD0
@@ -223,9 +226,13 @@ static void settings_write(void) {
     forge_log(ok ? LOG_INFO : LOG_WARN, "gather-map: settings %s", ok ? "saved" : "could not be saved");
 }
 
-#define MAX_VIEWS 4
-static struct { u32 obj, count, inst[MAX_ICONS]; } g_views[MAX_VIEWS];
-static u32 g_next_view;
+// The icon objects the plugin has instances in. The whole map's lives for the quest, but the area map and its icon
+// object are made anew in every area, so old ones pile up here and have to make room without pushing the whole
+// map's out (its icons would freeze on the map).
+#define MAX_VIEWS 32
+enum { VIEW_UNKNOWN, VIEW_AREA, VIEW_WHOLE }; // known from the first update on
+static struct { u32 obj, count, kind, age, inst[MAX_ICONS]; } g_views[MAX_VIEWS];
+static u32 g_view_age;
 
 #define FN(type, off) ((type)(g_main + (off)))
 
@@ -292,10 +299,33 @@ static void pop_icon(u32 pop, u32 *kind, u32 *color) {
     if (*color >= COLOR_COUNT) *color = COLOR_GRAY;
 }
 
+// The entry for a spot that the full map's picture has no room for where it really is, or 0.
+static const Shift *find_shift(u32 map, u32 area, float x, float z) {
+    for (u32 i = 0; i < SHIFT_COUNT && g_shifts[i].map <= map; i++) {
+        const Shift *s = &g_shifts[i];
+        if (s->map != map || s->area != area) continue;
+        float dx = x - s->x, dz = z - s->z;
+        if (dx > -1.5f && dx < 1.5f && dz > -1.5f && dz < 1.5f) return s;
+    }
+    return 0;
+}
+
 static u32 view_of(u32 obj) {
     u32 i = 0;
     while (i < MAX_VIEWS && g_views[i].obj != obj) i++;
     return i;
+}
+
+// The slot for a new icon object: an empty one or one whose object is gone, else the oldest area map's, else the
+// oldest not known to be the whole map's.
+static u32 free_view(void) {
+    u32 best = 0, best_rank = 0;
+    for (u32 i = 0; i < MAX_VIEWS; i++) {
+        if (!g_views[i].obj || *(u32 *)g_views[i].obj != g_main + ICON_VTABLE) return i;
+        u32 rank = g_views[i].kind == VIEW_AREA ? 3 : g_views[i].kind == VIEW_UNKNOWN ? 2 : 1;
+        if (rank > best_rank || (rank == best_rank && g_views[i].age < g_views[best].age)) { best = i; best_rank = rank; }
+    }
+    return best;
 }
 
 static void icon_init(u32 obj) {
@@ -303,9 +333,11 @@ static void icon_init(u32 obj) {
     g_settings_wait = 0;
     settings_read(); // a quest is loading: the save is set up by now
     u32 i = view_of(obj);
-    if (i == MAX_VIEWS) i = g_next_view++ % MAX_VIEWS; // a freed object's slot; its instances went with it
+    if (i == MAX_VIEWS) i = free_view();
     g_views[i].obj = obj;
     g_views[i].count = 0;
+    g_views[i].kind = VIEW_UNKNOWN;
+    g_views[i].age = g_view_age++;
     u32 gui = *(u32 *)(obj + ICON_GUI), dti = *(u32 *)(g_main + GOT_ICON_INST_DTI);
     for (u32 k = 0; k < MAX_ICONS; k++) {
         u32 inst = FN(NewInstance, GUI_NEW_INSTANCE)(gui, *(u32 *)(obj + ICON_INST_SRC), ANIM_ICN,
@@ -325,6 +357,7 @@ static void icon_update(u32 obj) {
     u32 count = g_views[v].count, *inst = g_views[v].inst;
     u32 gui = *(u32 *)(obj + ICON_GUI), view = *(u32 *)(obj + ICON_VIEW);
     u32 used = 0, pool = pop_pool();
+    if (view) g_views[v].kind = (*(u32 **)view)[VIEW_SHOWS_AREA] == g_main + WHOLE_SHOWS_AREA ? VIEW_WHOLE : VIEW_AREA;
     if (g_enabled && view && pool) {
         u32 *vt = *(u32 **)view;
         g_map = (int)*(u32 *)(view + VIEW_MAP);
@@ -352,6 +385,12 @@ static void icon_update(u32 obj) {
                     alpha = (u32)(t * t * 255.0f);
                     if (alpha < 8) continue;
                 }
+            }
+            // The full map is a simplified picture: keep the icon on the area it belongs to.
+            if (g_views[v].kind == VIEW_WHOLE) {
+                const Shift *s = find_shift((u32)g_map, area, at[0], at[2]);
+                if (s && s->dx == SHIFT_NOT_DRAWN) continue;
+                if (s) { on_map[0] += s->dx * 0.25f; on_map[1] += s->dy * 0.25f; }
             }
             u32 id = inst[used++];
             FN(SetLayer, UIO_SET_LAYER)(obj, id, 1, 2, 5);
